@@ -76,7 +76,7 @@ func NewRiver(c *Config) (*River, error) {
 	cfg.HTTPS = r.c.ESHttps
 	r.es = elastic.NewClient(cfg)
 
-	go InitStatus(r.c.StatAddr, r.c.StatPath)
+	go r.RunHTTP(r.c.StatAddr, r.c.StatPath)
 
 	return r, nil
 }
@@ -249,6 +249,7 @@ func (r *River) prepareRule() error {
 					rr.Parent = rule.Parent
 					rr.ID = rule.ID
 					rr.FieldMapping = rule.FieldMapping
+					rr.IDWithTablePrefix = rule.IDWithTablePrefix
 				}
 			} else {
 				key := ruleKey(rule.Schema, rule.Table)
