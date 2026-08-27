@@ -4,87 +4,64 @@ import (
 	"flag"
 	"os"
 	"os/signal"
-	"runtime"
 	"syscall"
 
 	"github.com/juju/errors"
+	"github.com/sidchai/go-mysql-elasticsearch/river"
 	"github.com/siddontang/go-log/log"
-	"github.com/siddontang/go-mysql-elasticsearch/river"
 )
 
-var configFile = flag.String("config", "./etc/river.toml", "go-mysql-elasticsearch config file")
-var my_addr = flag.String("my_addr", "", "MySQL addr")
-var my_user = flag.String("my_user", "", "MySQL user")
-var my_pass = flag.String("my_pass", "", "MySQL password")
-var es_addr = flag.String("es_addr", "", "Elasticsearch addr")
-var data_dir = flag.String("data_dir", "", "path for go-mysql-elasticsearch to save data")
-var server_id = flag.Int("server_id", 0, "MySQL server id, as a pseudo slave")
-var flavor = flag.String("flavor", "", "flavor: mysql or mariadb")
-var execution = flag.String("exec", "", "mysqldump execution path")
-var logLevel = flag.String("log_level", "info", "log level")
+// 命令行 flag 覆盖 toml 配置，便于 systemd / k8s 推到同一镜像后只传凭证。
+// 保留下划线命名以完全兼容原项目使用习惯。
+var (
+	configFile     = flag.String("config", "./etc/river.toml", "config file path")
+	myAddr         = flag.String("my_addr", "", "MySQL addr (overrides toml)")
+	myUser         = flag.String("my_user", "", "MySQL user (overrides toml)")
+	myPass         = flag.String("my_pass", "", "MySQL password (overrides toml)")
+	esAddr         = flag.String("es_addr", "", "Elasticsearch addr (overrides toml)")
+	esUser         = flag.String("es_user", "", "Elasticsearch user (overrides toml)")
+	esPass         = flag.String("es_pass", "", "Elasticsearch password (overrides toml)")
+	esCAFile       = flag.String("es_ca_file", "", "Elasticsearch CA file path (overrides toml)")
+	esInsecureSkip = flag.Bool("es_insecure_skip_tls", false, "skip TLS verification for ES (NOT recommended in prod)")
+	dataDir        = flag.String("data_dir", "", "path to persist master.info")
+	serverID       = flag.Int("server_id", 0, "MySQL server id, as a pseudo slave")
+	flavor         = flag.String("flavor", "", "flavor: mysql or mariadb")
+	execution      = flag.String("exec", "", "mysqldump execution path")
+	logLevel       = flag.String("log_level", "info", "log level")
+)
 
 func main() {
-	runtime.GOMAXPROCS(runtime.NumCPU())
+	// Go 1.5+ 默认 GOMAXPROCS=NumCPU，原代码重设其实是冗余；
+	// 容器 cgroup 场景下可接入 uber-go/automaxprocs，不应该跳过。
 	flag.Parse()
 
 	log.SetLevelByName(*logLevel)
 
 	sc := make(chan os.Signal, 1)
 	signal.Notify(sc,
-		os.Kill,
 		os.Interrupt,
 		syscall.SIGHUP,
 		syscall.SIGINT,
 		syscall.SIGTERM,
-		syscall.SIGQUIT)
+		syscall.SIGQUIT,
+	)
 
 	cfg, err := river.NewConfigWithFile(*configFile)
 	if err != nil {
-		println(errors.ErrorStack(err))
-		return
+		log.Fatalf("load config %s err: %s", *configFile, errors.ErrorStack(err))
 	}
-
-	if len(*my_addr) > 0 {
-		cfg.MyAddr = *my_addr
-	}
-
-	if len(*my_user) > 0 {
-		cfg.MyUser = *my_user
-	}
-
-	if len(*my_pass) > 0 {
-		cfg.MyPassword = *my_pass
-	}
-
-	if *server_id > 0 {
-		cfg.ServerID = uint32(*server_id)
-	}
-
-	if len(*es_addr) > 0 {
-		cfg.ESAddr = *es_addr
-	}
-
-	if len(*data_dir) > 0 {
-		cfg.DataDir = *data_dir
-	}
-
-	if len(*flavor) > 0 {
-		cfg.Flavor = *flavor
-	}
-
-	if len(*execution) > 0 {
-		cfg.DumpExec = *execution
-	}
+	applyFlagOverrides(cfg)
 
 	r, err := river.NewRiver(cfg)
 	if err != nil {
-		println(errors.ErrorStack(err))
-		return
+		log.Fatalf("new river err: %s", errors.ErrorStack(err))
 	}
 
 	done := make(chan struct{}, 1)
 	go func() {
-		r.Run()
+		if err := r.Run(); err != nil {
+			log.Errorf("river run err: %v", err)
+		}
 		done <- struct{}{}
 	}()
 
@@ -97,4 +74,44 @@ func main() {
 
 	r.Close()
 	<-done
+}
+
+// applyFlagOverrides 将命令行 flag 中非空的值写回配置。抽出函数便于单测与阅读。
+func applyFlagOverrides(cfg *river.Config) {
+	if *myAddr != "" {
+		cfg.MyAddr = *myAddr
+	}
+	if *myUser != "" {
+		cfg.MyUser = *myUser
+	}
+	if *myPass != "" {
+		cfg.MyPassword = *myPass
+	}
+	if *esAddr != "" {
+		cfg.ESAddr = *esAddr
+	}
+	if *esUser != "" {
+		cfg.ESUser = *esUser
+	}
+	if *esPass != "" {
+		cfg.ESPassword = *esPass
+	}
+	if *esCAFile != "" {
+		cfg.ESCAFile = *esCAFile
+	}
+	if *esInsecureSkip {
+		cfg.ESInsecureSkipTLS = true
+	}
+	if *serverID > 0 {
+		cfg.ServerID = uint32(*serverID)
+	}
+	if *dataDir != "" {
+		cfg.DataDir = *dataDir
+	}
+	if *flavor != "" {
+		cfg.Flavor = *flavor
+	}
+	if *execution != "" {
+		cfg.DumpExec = *execution
+	}
 }

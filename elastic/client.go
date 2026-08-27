@@ -3,11 +3,16 @@ package elastic
 import (
 	"bytes"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"fmt"
-	"io/ioutil"
+	"io"
+	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"strings"
+	"time"
 
 	"github.com/juju/errors"
 )
@@ -25,40 +30,91 @@ type Client struct {
 }
 
 // ClientConfig is the configuration for the client.
+// 安全与可靠性字段均为零值友好：默认 InsecureSkipTLS=false（严格校验），
+// RequestTimeout=0 表示使用上层传入的默认值（现为 30s）。
 type ClientConfig struct {
 	HTTPS    bool
 	Addr     string
 	User     string
 	Password string
+
+	// CAFile 可选 CA 证书路径；不为空时会加载并仅信任该 CA。
+	CAFile string
+	// InsecureSkipTLS 默认 false，仅联调/自签证书临时场景可设 true。
+	InsecureSkipTLS bool
+	// RequestTimeout 单次 HTTP 请求超时，防止 ES 挂死时永久阻塞。
+	RequestTimeout time.Duration
+	// MaxIdleConnsPerHost HTTP 连接池上限，高睁 bulk 场景调高可减少连接重建。
+	MaxIdleConnsPerHost int
 }
 
-// NewClient creates the Cient with configuration.
-func NewClient(conf *ClientConfig) *Client {
+// NewClient 创建 ES 客户端。
+// 较之后返回 error 的原因：加载 CA 证书可能失败（文件不存在/格式错误），
+// 不能静默丢揉，必须让调用方事先拿到明确错误。
+func NewClient(conf *ClientConfig) (*Client, error) {
 	c := new(Client)
 
 	c.Addr = conf.Addr
 	c.User = conf.User
 	c.Password = conf.Password
 
-	if conf.HTTPS {
-		c.Protocol = "https"
-		tr := &http.Transport{
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
-		}
-		c.c = &http.Client{Transport: tr}
-	} else {
-		c.Protocol = "http"
-		c.c = &http.Client{}
+	timeout := conf.RequestTimeout
+	if timeout == 0 {
+		timeout = 30 * time.Second
+	}
+	maxIdle := conf.MaxIdleConnsPerHost
+	if maxIdle <= 0 {
+		maxIdle = 32
 	}
 
-	return c
+	// Transport 参数参考 net/http 默认值但针对高 QPS bulk 场景调优，避免频繁连接重建
+	tr := &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   10 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		MaxIdleConns:          100,
+		MaxIdleConnsPerHost:   maxIdle,
+		MaxConnsPerHost:       maxIdle * 2,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+	}
+
+	if conf.HTTPS {
+		c.Protocol = "https"
+		tlsCfg := &tls.Config{
+			InsecureSkipVerify: conf.InsecureSkipTLS,
+			MinVersion:         tls.VersionTLS12,
+		}
+		if conf.CAFile != "" {
+			caPEM, err := os.ReadFile(conf.CAFile)
+			if err != nil {
+				return nil, errors.Annotatef(err, "read es ca file %s", conf.CAFile)
+			}
+			pool := x509.NewCertPool()
+			if !pool.AppendCertsFromPEM(caPEM) {
+				return nil, errors.Errorf("invalid ca file %s", conf.CAFile)
+			}
+			tlsCfg.RootCAs = pool
+		}
+		tr.TLSClientConfig = tlsCfg
+	} else {
+		c.Protocol = "http"
+	}
+
+	c.c = &http.Client{Transport: tr, Timeout: timeout}
+	return c, nil
 }
 
 // ResponseItem is the ES item in the response.
+// Type 字段在 ES 7+ 不再返回，保留仅为反序列化兼容、老集群场景。
 type ResponseItem struct {
 	ID      string                 `json:"_id"`
 	Index   string                 `json:"_index"`
-	Type    string                 `json:"_type"`
+	Type    string                 `json:"_type,omitempty"`
 	Version int                    `json:"_version"`
 	Found   bool                   `json:"found"`
 	Source  map[string]interface{} `json:"_source"`
@@ -91,20 +147,20 @@ type BulkRequest struct {
 }
 
 func (r *BulkRequest) bulk(buf *bytes.Buffer) error {
+	// ES 7+ 已移除 _type，ES 9 完全不接受，这里不再写入 metaData
+	// r.Type 字段保留在结构体中仅为向后兼容，不参与请求构造
 	meta := make(map[string]map[string]string)
 	metaData := make(map[string]string)
 	if len(r.Index) > 0 {
 		metaData["_index"] = r.Index
-	}
-	if len(r.Type) > 0 {
-		metaData["_type"] = r.Type
 	}
 
 	if len(r.ID) > 0 {
 		metaData["_id"] = r.ID
 	}
 	if len(r.Parent) > 0 {
-		metaData["_parent"] = r.Parent
+		// ES 6+ 以 routing 替代已废弃的 _parent
+		metaData["routing"] = r.Parent
 	}
 	if len(r.Pipeline) > 0 {
 		metaData["pipeline"] = r.Pipeline
@@ -158,9 +214,10 @@ type BulkResponse struct {
 }
 
 // BulkResponseItem is the item in the bulk response.
+// Type 字段在 ES 7+ 不再返回，保留仅为反序列化兼容。
 type BulkResponseItem struct {
 	Index   string          `json:"_index"`
-	Type    string          `json:"_type"`
+	Type    string          `json:"_type,omitempty"`
 	ID      string          `json:"_id"`
 	Version int             `json:"_version"`
 	Status  int             `json:"status"`
@@ -185,12 +242,31 @@ type Mapping map[string]struct {
 }
 
 // DoRequest sends a request with body to ES.
-func (c *Client) DoRequest(method string, url string, body *bytes.Buffer) (*http.Response, error) {
-	req, err := http.NewRequest(method, url, body)
-	req.Header.Add("Content-Type", "application/json")
+// 针对 ES 8/9 兼容模式处理：
+//   - Accept 与 Content-Type 必须成对使用 vendor type 且 compatible-with 版本一致，
+//     ES 9.x 强制校验（仅一边带 compatible-with 会返回 media_type_header_exception，
+//     报错原文：A compatible version is required on both Content-Type and Accept headers）
+//   - bulk 端点：Content-Type 用 application/vnd.elasticsearch+x-ndjson;compatible-with=8
+//   - 其他端点：Content-Type 用 application/vnd.elasticsearch+json;compatible-with=8
+//
+// compatible-with=8 在 ES 9 表示"按 ES 8 响应格式返回"（保留 fork 仓库的多版本兼容设计），
+// 在 ES 8 等同于原生格式（同版本兼容标签 no-op），所以 ES 8/9 集群都能工作。
+//
+// 形参命名 reqURL 而非 url，避免遮蔽 import 的 net/url 包。
+func (c *Client) DoRequest(method string, reqURL string, body *bytes.Buffer) (*http.Response, error) {
+	req, err := http.NewRequest(method, reqURL, body)
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
+
+	// bulk 端点固定后缀 /_bulk（可能为 /_bulk 或 /{index}/_bulk），
+	// 用 url.Parse 取 Path 段判断，防止 query string（如 ?refresh=true）误判
+	contentType := "application/vnd.elasticsearch+json;compatible-with=8"
+	if parsed, perr := url.Parse(reqURL); perr == nil && strings.HasSuffix(parsed.Path, "/_bulk") {
+		contentType = "application/vnd.elasticsearch+x-ndjson;compatible-with=8"
+	}
+	req.Header.Set("Content-Type", contentType)
+	req.Header.Set("Accept", "application/vnd.elasticsearch+json;compatible-with=8")
 	if len(c.User) > 0 && len(c.Password) > 0 {
 		req.SetBasicAuth(c.User, c.Password)
 	}
@@ -221,7 +297,7 @@ func (c *Client) Do(method string, url string, body map[string]interface{}) (*Re
 	ret := new(Response)
 	ret.Code = resp.StatusCode
 
-	data, err := ioutil.ReadAll(resp.Body)
+	data, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
@@ -253,7 +329,7 @@ func (c *Client) DoBulk(url string, items []*BulkRequest) (*BulkResponse, error)
 	ret := new(BulkResponse)
 	ret.Code = resp.StatusCode
 
-	data, err := ioutil.ReadAll(resp.Body)
+	data, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
@@ -286,19 +362,21 @@ func (c *Client) CreateMapping(index string, docType string, mapping map[string]
 		return errors.Errorf("Error: %s, code: %d", http.StatusText(r.Code), r.Code)
 	}
 
-	reqURL = fmt.Sprintf("%s://%s/%s/%s/_mapping", c.Protocol, c.Addr,
-		url.QueryEscape(index),
-		url.QueryEscape(docType))
+	// ES 7+ typeless API：/{index}/_mapping，docType 入参保留仅为签名兼容
+	_ = docType
+	reqURL = fmt.Sprintf("%s://%s/%s/_mapping", c.Protocol, c.Addr,
+		url.QueryEscape(index))
 
-	_, err = c.Do("POST", reqURL, mapping)
+	_, err = c.Do("PUT", reqURL, mapping)
 	return errors.Trace(err)
 }
 
 // GetMapping gets the mapping.
+// docType 入参保留仅为签名兼容，ES 7+ 已移除 type
 func (c *Client) GetMapping(index string, docType string) (*MappingResponse, error) {
-	reqURL := fmt.Sprintf("%s://%s/%s/%s/_mapping", c.Protocol, c.Addr,
-		url.QueryEscape(index),
-		url.QueryEscape(docType))
+	_ = docType
+	reqURL := fmt.Sprintf("%s://%s/%s/_mapping", c.Protocol, c.Addr,
+		url.QueryEscape(index))
 	buf := bytes.NewBuffer(nil)
 	resp, err := c.DoRequest("GET", reqURL, buf)
 
@@ -308,7 +386,7 @@ func (c *Client) GetMapping(index string, docType string) (*MappingResponse, err
 
 	defer resp.Body.Close()
 
-	data, err := ioutil.ReadAll(resp.Body)
+	data, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
@@ -341,20 +419,22 @@ func (c *Client) DeleteIndex(index string) error {
 }
 
 // Get gets the item by id.
+// docType 入参保留仅为签名兼容，ES 7+ URL 统一为 /{index}/_doc/{id}
 func (c *Client) Get(index string, docType string, id string) (*Response, error) {
-	reqURL := fmt.Sprintf("%s://%s/%s/%s/%s", c.Protocol, c.Addr,
+	_ = docType
+	reqURL := fmt.Sprintf("%s://%s/%s/_doc/%s", c.Protocol, c.Addr,
 		url.QueryEscape(index),
-		url.QueryEscape(docType),
 		url.QueryEscape(id))
 
 	return c.Do("GET", reqURL, nil)
 }
 
-// Update creates or updates the data
+// Update creates or updates the data.
+// docType 入参保留仅为签名兼容
 func (c *Client) Update(index string, docType string, id string, data map[string]interface{}) error {
-	reqURL := fmt.Sprintf("%s://%s/%s/%s/%s", c.Protocol, c.Addr,
+	_ = docType
+	reqURL := fmt.Sprintf("%s://%s/%s/_doc/%s", c.Protocol, c.Addr,
 		url.QueryEscape(index),
-		url.QueryEscape(docType),
 		url.QueryEscape(id))
 
 	r, err := c.Do("PUT", reqURL, data)
@@ -370,10 +450,11 @@ func (c *Client) Update(index string, docType string, id string, data map[string
 }
 
 // Exists checks whether id exists or not.
+// docType 入参保留仅为签名兼容
 func (c *Client) Exists(index string, docType string, id string) (bool, error) {
-	reqURL := fmt.Sprintf("%s://%s/%s/%s/%s", c.Protocol, c.Addr,
+	_ = docType
+	reqURL := fmt.Sprintf("%s://%s/%s/_doc/%s", c.Protocol, c.Addr,
 		url.QueryEscape(index),
-		url.QueryEscape(docType),
 		url.QueryEscape(id))
 
 	r, err := c.Do("HEAD", reqURL, nil)
@@ -385,10 +466,11 @@ func (c *Client) Exists(index string, docType string, id string) (bool, error) {
 }
 
 // Delete deletes the item by id.
+// docType 入参保留仅为签名兼容
 func (c *Client) Delete(index string, docType string, id string) error {
-	reqURL := fmt.Sprintf("%s://%s/%s/%s/%s", c.Protocol, c.Addr,
+	_ = docType
+	reqURL := fmt.Sprintf("%s://%s/%s/_doc/%s", c.Protocol, c.Addr,
 		url.QueryEscape(index),
-		url.QueryEscape(docType),
 		url.QueryEscape(id))
 
 	r, err := c.Do("DELETE", reqURL, nil)
@@ -419,11 +501,12 @@ func (c *Client) IndexBulk(index string, items []*BulkRequest) (*BulkResponse, e
 	return c.DoBulk(reqURL, items)
 }
 
-// IndexTypeBulk sends the bulk request for index and doc type.
+// IndexTypeBulk sends the bulk request for index.
+// ES 7+ typeless：docType 入参保留仅为签名兼容，实际走 /{index}/_bulk
 func (c *Client) IndexTypeBulk(index string, docType string, items []*BulkRequest) (*BulkResponse, error) {
-	reqURL := fmt.Sprintf("%s://%s/%s/%s/_bulk", c.Protocol, c.Addr,
-		url.QueryEscape(index),
-		url.QueryEscape(docType))
+	_ = docType
+	reqURL := fmt.Sprintf("%s://%s/%s/_bulk", c.Protocol, c.Addr,
+		url.QueryEscape(index))
 
 	return c.DoBulk(reqURL, items)
 }
